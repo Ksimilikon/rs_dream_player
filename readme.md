@@ -61,6 +61,7 @@ and zero architectural overhead.
 - Consumption resources of the device is very low 
 - Crossplatform for all popular operating systems
 - Tracks have individual volume to make fast fix volume of track
+- Modding system for expansion functional of app
 
 # Build
 

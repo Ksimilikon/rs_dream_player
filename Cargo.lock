@@ -1052,7 +1052,7 @@ dependencies = [
 
 [[package]]
 name = "dream_player"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "android_jni",
  "api",

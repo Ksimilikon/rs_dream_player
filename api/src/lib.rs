@@ -23,6 +23,8 @@ pub mod cdc;
 pub mod con;
 pub mod idx;
 pub mod mem;
+#[cfg(feature = "modding")]
+pub mod mods;
 pub mod panic;
 pub mod player;
 pub mod sync;
@@ -178,6 +180,12 @@ fn try_init(
         music_dir: ptr_to_path(music_dir)?,
     };
     let core = Core::new(dirs, need_db)?;
+    // mods reach the core through this resolver (`ModHost::get_api`).
+    #[cfg(feature = "modding")]
+    core.get_mods()
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .set_api_resolver(mods::resolve);
     // a concurrent `init` may have won the race since the check above.
     GLOBAL_STATE
         .set(Mutex::new(core))

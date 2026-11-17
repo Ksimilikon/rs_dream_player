@@ -15,8 +15,17 @@ audio_structs = { workspace = true }
 storage = { workspace = true }
 codec = { workspace = true }
 vpair = { workspace = true }
+mod_sys = { workspace = true, optional = true, features = ["modding"] }
 
 libloading = "0.9.0"
 
 [dev-dependencies]
 tempfile = "3.24.0"
+
+[features]
+# mod system: the `mods_*` C ABI over the `ModManager` owned by the core.
+modding = ["core/modding", "dep:mod_sys"]
+
+[[test]]
+name = "mods_flow"
+required-features = ["modding"]

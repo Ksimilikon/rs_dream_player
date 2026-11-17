@@ -1,0 +1,20 @@
+[package]
+name = "mod_sys"
+version = "0.1.0"
+edition = "2024"
+
+[features]
+# `modding` — the side of the core: `ModManager` (loading and managing mods).
+# Mods depend on this crate without features and get only the ABI types and
+# the `export_mod!` macro.
+default = []
+modding = ["dep:libloading"]
+
+# Dynamic loading exists only on desktop; on Android / iOS mods are linked
+# statically into the frontend and registered with `mods_add_static`.
+[target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
+libloading = { version = "0.9", optional = true }
+
+[[test]]
+name = "static_mod"
+required-features = ["modding"]

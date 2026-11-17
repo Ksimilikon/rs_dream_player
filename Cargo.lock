@@ -129,6 +129,7 @@ dependencies = [
  "codec",
  "core",
  "libloading",
+ "mod_sys",
  "storage",
  "tempfile",
  "vpair",
@@ -590,6 +591,7 @@ version = "0.1.0"
 dependencies = [
  "audio",
  "audio_structs",
+ "mod_sys",
  "serde",
  "storage",
  "toml",
@@ -1052,7 +1054,7 @@ dependencies = [
 
 [[package]]
 name = "dream_player"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "android_jni",
  "api",
@@ -1976,6 +1978,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "mod_sys"
+version = "0.1.0"
+dependencies = [
+ "libloading",
+]
+
+[[package]]
 name = "moxcms"
 version = "0.8.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2036,10 +2045,6 @@ dependencies = [
  "memchr",
  "minimal-lexical",
 ]
-
-[[package]]
-name = "notify_hub"
-version = "0.1.0"
 
 [[package]]
 name = "num-bigint"

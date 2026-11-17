@@ -8,6 +8,11 @@ storage = { workspace = true }
 audio = { workspace = true }
 audio_structs = { workspace = true }
 vpair = { workspace = true }
+mod_sys = { workspace = true, optional = true, features = ["modding"] }
 
 serde = { version = "1", features = ["derive"] }
 toml = "1"
+
+[features]
+# mod system: `Core` owns a `ModManager` (see the `mod_sys` crate).
+modding = ["dep:mod_sys"]

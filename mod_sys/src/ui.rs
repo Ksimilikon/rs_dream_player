@@ -2,7 +2,8 @@
 //!
 //! - menu actions ([`UiAction`]): main menu, playlist / song context menus —
 //!   the titles are copied by the host;
-//! - tabs ([`Tab`]): pages built from [`Element`]s. Tabs are kept **by
+//! - tabs ([`Tab`]): pages built from [`Element`]s (text, image, input,
+//!   button, list, box, info, toggle, select). Tabs are kept **by
 //!   reference**: the mod owns the memory, changes it in place whenever it
 //!   wants, the frontend re-reads it (e.g. on every render). There is no
 //!   synchronization — the mod is trusted.
@@ -66,6 +67,23 @@ pub enum Element {
     /// play (`engine_add_track_path`). The meaning is a convention between
     /// the mod and the frontend.
     Info { strings: *const *const c_char, len: usize } = 6,
+    /// an on / off switch (checkbox). The mod owns `on`: switching calls
+    /// `action(ctx, target)` with `target` = the requested state (`1` on,
+    /// `0` off); the mod stores the new state into `on` itself (or keeps the
+    /// old one to refuse). The frontend never writes `on`, only reads it.
+    Toggle { title: *const c_char, on: bool, action: ActionFn, ctx: *mut c_void } = 7,
+    /// a choice of one of `items` (dropdown / radio group). The mod owns
+    /// `selected` — the index of the current item, `>= len` = none.
+    /// Choosing calls `on_select(ctx, index)`; the mod stores the index into
+    /// `selected` itself. The frontend never writes `selected`.
+    Select {
+        title: *const c_char,
+        items: *const *const c_char,
+        len: usize,
+        selected: usize,
+        on_select: ActionFn,
+        ctx: *mut c_void,
+    } = 8,
 }
 
 // the mod owns the memory behind the pointers and declares it readable from
@@ -107,25 +125,46 @@ impl Element {
         }
     }
 
-    /// strings of a [`Element::List`] / [`Element::Info`]; empty for
-    /// everything else. Null items are skipped.
+    /// strings of a [`Element::List`] / [`Element::Info`] /
+    /// [`Element::Select`]; empty for everything else. Null items are
+    /// skipped.
     pub fn strings(&self) -> impl Iterator<Item = &CStr> {
         let items = match *self {
-            Element::List { items, len, .. } => unsafe { slice(items, len) },
+            Element::List { items, len, .. } | Element::Select { items, len, .. } => unsafe { slice(items, len) },
             Element::Info { strings, len } => unsafe { slice(strings, len) },
             _ => &[],
         };
         items.iter().filter_map(|&p| unsafe { cstr(p) })
     }
 
-    /// presses a [`Element::Button`] (`target` ignored) or selects item
-    /// `target` of a [`Element::List`]. Other elements, a list without
-    /// `on_select` or an index out of range → [`ModStatus::InvalidArg`].
+    /// the title of a [`Element::Button`] / [`Element::Toggle`] /
+    /// [`Element::Select`], the text of a [`Element::Text`]; `None` for
+    /// everything else or a null pointer.
+    pub fn title(&self) -> Option<&CStr> {
+        match *self {
+            Element::Text { text: t }
+            | Element::Button { title: t, .. }
+            | Element::Toggle { title: t, .. }
+            | Element::Select { title: t, .. } => unsafe { cstr(t) },
+            _ => None,
+        }
+    }
+
+    /// acts on an element, as the user would:
+    /// - [`Element::Button`]: presses it, `target` ignored;
+    /// - [`Element::List`]: selects item `target`;
+    /// - [`Element::Toggle`]: asks for state `target` (`0` / `1`);
+    /// - [`Element::Select`]: chooses item `target`.
+    ///
+    /// Other elements, a list without `on_select`, an index out of range or
+    /// a toggle state other than `0` / `1` → [`ModStatus::InvalidArg`].
     /// Only while the mod is running.
     pub fn activate(&self, target: u64) -> Result<(), ModStatus> {
         let code = match *self {
             Element::Button { action, ctx, .. } => unsafe { action(ctx, 0) },
             Element::List { len, on_select: Some(f), ctx, .. } if target < len as u64 => unsafe { f(ctx, target) },
+            Element::Toggle { action, ctx, .. } if target <= 1 => unsafe { action(ctx, target) },
+            Element::Select { len, on_select, ctx, .. } if target < len as u64 => unsafe { on_select(ctx, target) },
             _ => return Err(ModStatus::InvalidArg),
         };
         ModStatus::check(code)

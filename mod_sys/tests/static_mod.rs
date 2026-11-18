@@ -142,3 +142,45 @@ fn status_codes_roundtrip() {
     assert_eq!(ModStatus::check(0), Ok(()));
     assert_eq!(ModStatus::check(101), Err(ModStatus::StopFailed));
 }
+
+static TOGGLED: AtomicU64 = AtomicU64::new(u64::MAX);
+static CHOSEN: AtomicU64 = AtomicU64::new(u64::MAX);
+
+unsafe extern "C" fn on_toggle(_ctx: *mut c_void, target: u64) -> u32 {
+    TOGGLED.store(target, Ordering::SeqCst);
+    0
+}
+
+unsafe extern "C" fn on_choose(_ctx: *mut c_void, target: u64) -> u32 {
+    CHOSEN.store(target, Ordering::SeqCst);
+    0
+}
+
+#[test]
+fn toggle_and_select() {
+    let toggle = Element::Toggle { title: c"Loud".as_ptr(), on: false, action: on_toggle, ctx: std::ptr::null_mut() };
+    assert_eq!(toggle.title(), Some(c"Loud"));
+    toggle.activate(1).unwrap();
+    assert_eq!(TOGGLED.load(Ordering::SeqCst), 1);
+    toggle.activate(0).unwrap();
+    assert_eq!(TOGGLED.load(Ordering::SeqCst), 0);
+    assert_eq!(toggle.activate(2), Err(ModStatus::InvalidArg));
+    assert_eq!(toggle.strings().count(), 0);
+
+    let items = [c"mp3".as_ptr(), c"flac".as_ptr()];
+    let select = Element::Select {
+        title: c"Format".as_ptr(),
+        items: items.as_ptr(),
+        len: items.len(),
+        selected: 0,
+        on_select: on_choose,
+        ctx: std::ptr::null_mut(),
+    };
+    assert_eq!(select.title(), Some(c"Format"));
+    assert_eq!(select.strings().collect::<Vec<_>>(), [c"mp3", c"flac"]);
+    select.activate(1).unwrap();
+    assert_eq!(CHOSEN.load(Ordering::SeqCst), 1);
+    assert_eq!(select.activate(2), Err(ModStatus::InvalidArg));
+
+    assert_eq!(Element::Info { strings: std::ptr::null(), len: 0 }.title(), None);
+}

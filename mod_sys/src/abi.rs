@@ -7,7 +7,11 @@ use std::ffi::{CStr, c_char, c_void};
 
 /// bumped on every incompatible change of the ABI. A mod reports the version
 /// it was built with in [`RawMeta::abi`], the host rejects others.
-pub const ABI_VERSION: u32 = 1;
+///
+/// - `1` — the first version;
+/// - `2` — `Element::Toggle` / `Element::Select` (the size of `Element`
+///   grew).
+pub const ABI_VERSION: u32 = 2;
 
 pub const SYM_HELLO: &CStr = c"mod_hello";
 pub const SYM_INIT: &CStr = c"mod_init";

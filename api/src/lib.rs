@@ -5,7 +5,8 @@
 //! - [`idx::FFIIdxStatus`] — `idx_*`;
 //! - [`cdc::FFICdcStatus`] — `cdc_*`;
 //! - [`con::FFIConStatus`] — `con_*`;
-//! - [`sync::FFISyncStatus`] — `sync_*`.
+//! - [`sync::FFISyncStatus`] — `sync_*`;
+//! - [`dirs::core_get_dir`] reuses [`idx::FFIIdxStatus`].
 //!
 //! no exported function lets a panic escape: every failure becomes a status
 //! code, a panic — the `Panic` status (see [`panic`]). Status enums are
@@ -21,6 +22,7 @@ use std::{
 
 pub mod cdc;
 pub mod con;
+pub mod dirs;
 pub mod idx;
 pub mod mem;
 #[cfg(feature = "modding")]
@@ -192,6 +194,20 @@ fn try_init(
         .map_err(|_| FFIInitStatus::AlreadyInitialized)
 }
 
+/// a path → owned C string (the inverse of [`ptr_to_path`]); null if the
+/// path holds a NUL byte. Free with `idx_free_string`.
+pub(crate) fn path_to_c(p: &std::path::Path) -> *mut c_char {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        std::ffi::CString::new(p.as_os_str().as_bytes()).map_or(std::ptr::null_mut(), |s| s.into_raw())
+    }
+    #[cfg(not(unix))]
+    {
+        idx::to_c(&p.to_string_lossy())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::ptr;
@@ -229,6 +245,11 @@ mod tests {
             FFIIdxStatus::NotInitialized
         );
         assert!(cover.is_null() && cover_len == 0, "the out-parameters are reset");
+
+        let mut dir = ptr::dangling_mut();
+        assert_eq!(unsafe { dirs::core_get_dir(3, &mut dir) }, FFIIdxStatus::NotInitialized);
+        assert!(dir.is_null(), "the out-parameter is reset");
+        assert_eq!(unsafe { dirs::core_get_dir(0, ptr::null_mut()) }, FFIIdxStatus::NullPointer);
 
         let (mut p, mut l) = (ptr::null_mut(), 0);
         assert_eq!(

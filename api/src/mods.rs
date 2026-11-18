@@ -116,18 +116,7 @@ fn status(r: Result<(), ModStatus>) -> ModStatus {
     r.err().unwrap_or(ModStatus::Ok)
 }
 
-/// a path → C string, the inverse of `ptr_to_path`.
-fn path_to_c(p: &Path) -> *mut c_char {
-    #[cfg(unix)]
-    {
-        use std::os::unix::ffi::OsStrExt;
-        std::ffi::CString::new(p.as_os_str().as_bytes()).map_or(ptr::null_mut(), |s| s.into_raw())
-    }
-    #[cfg(not(unix))]
-    {
-        to_c(&p.to_string_lossy())
-    }
-}
+use crate::path_to_c;
 
 // ───────────────────────────────── API ─────────────────────────────────────
 
@@ -352,8 +341,10 @@ pub unsafe extern "C" fn mods_get_tab(path: *const c_char, id: u32, out: *mut *c
     })
 }
 
-/// presses a `Button` (`target` ignored) or selects item `target` of a
-/// `List` — an element of a tab of the running mod `path`.
+/// acts on an element of a tab of the running mod `path`: presses a
+/// `Button` (`target` ignored), selects item `target` of a `List` / `Select`,
+/// asks a `Toggle` for state `target` (`0` off / `1` on). See
+/// `mod_sys::Element::activate`.
 ///
 /// # Safety
 /// `path` is a valid C string; `element` points to an element of a tab of
@@ -425,6 +416,7 @@ api_table! {
         con_free_devices_list, con_free_paired_list, con_free_bytes, sync_free_bytes,
     ],
     panic => [core_panic_count, core_last_panic],
+    dirs => [core_get_dir],
     idx => [
         idx_get_playlists, idx_get_tracks, idx_get_orphan_tracks, idx_set_track_ignore_orphan,
         idx_get_playlist_tracks, idx_get_track, idx_get_track_cover, idx_index_dir, idx_set_track_meta,

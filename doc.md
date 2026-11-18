@@ -20,6 +20,12 @@ A mod exports three C functions, each returns a `ModStatus` code (`0` = ok):
 - `mod_stop()` — stops the mod; `Ok` means its runtime is fully shut down and the library may be unloaded.
 
 The whole core C ABI is available through `ModHost::get_api(name)`; a mod must not link the core itself.
+Where to keep files: `core_get_dir(kind, out)` (0 cache, 1 config, 2 data, 3 music; free with `idx_free_string`).
+To put a downloaded song into the library: `idx_add_tracks`.
 Don't use `engine_*` from mods — playback belongs to the frontend; to get a song played, put it into an `Info` element.
+
+Tab elements (`mod_sys::ui::Element`): text, image, input, button, list, box, info, toggle, select.
+The mod owns the state of `Toggle` (`on`) and `Select` (`selected`): the frontend calls `mods_activate` with the requested state / index, the mod writes it.
+Mod ABI version: 2 (`mod_sys::abi::ABI_VERSION`).
 
 Rust mods implement `mod_sys::sdk::ModEntry` and call `mod_sys::export_mod!`.

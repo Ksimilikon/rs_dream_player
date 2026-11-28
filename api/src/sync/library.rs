@@ -286,6 +286,59 @@ pub struct PortionStats {
     pub playlists: u32,
 }
 
+/// A record in a data portion. The values are part of the C ABI.
+#[repr(u32)]
+#[derive(Debug, Clone, Copy)]
+pub enum TransferKind {
+    Song = 1,
+    SongMetadata = 2,
+    Playlist = 3,
+    DeletedPlaylist = 4,
+}
+
+pub(crate) struct TransferItem {
+    pub kind: TransferKind,
+    pub name: String,
+    pub hash: Option<String>,
+}
+
+pub(crate) fn transfer_items(
+    songs: &[Song],
+    playlists: &[Playlist],
+    deleted: &[DeletedPlaylist],
+) -> Vec<TransferItem> {
+    songs
+        .iter()
+        .map(|song| TransferItem {
+            kind: if song.data.is_empty() {
+                TransferKind::SongMetadata
+            } else {
+                TransferKind::Song
+            },
+            name: song
+                .meta
+                .as_ref()
+                .map(|meta| meta.title.as_str())
+                .filter(|title| !title.trim().is_empty())
+                .unwrap_or(&song.name)
+                .to_owned(),
+            hash: Some(hex(song.hash)),
+        })
+        .chain(playlists.iter().map(|p| TransferItem {
+            kind: TransferKind::Playlist,
+            name: p.name.clone(),
+            hash: None,
+        }))
+        .chain(deleted.iter().map(|p| TransferItem {
+            kind: TransferKind::DeletedPlaylist,
+            name: p.name.clone(),
+            hash: None,
+        }))
+        .collect()
+}
+
+pub(crate) type Portion = (Vec<u8>, PortionStats, Vec<TransferItem>);
+
 /// what to send one way — the same choice as an export.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Selection {
@@ -439,6 +492,11 @@ impl Plan {
     /// the next data portion; `None` — everything is sent. Reads files, so it
     /// is called without the core lock. An unreadable song file is skipped.
     pub fn next_portion(&mut self) -> Option<Result<(Vec<u8>, PortionStats), WireStatus>> {
+        self.next_portion_with_items()
+            .map(|portion| portion.map(|(data, stats, _)| (data, stats)))
+    }
+
+    pub(crate) fn next_portion_with_items(&mut self) -> Option<Result<Portion, WireStatus>> {
         // the songs with their files, then the ones without.
         for with_files in [true, false] {
             let songs = self.cut(with_files);
@@ -451,7 +509,7 @@ impl Plan {
             };
             return Some(
                 codec::encode(VERSION, &songs, &[])
-                    .map(|p| (p, stats))
+                    .map(|p| (p, stats, transfer_items(&songs, &[], &[])))
                     .map_err(internal),
             );
         }
@@ -481,7 +539,7 @@ impl Plan {
         };
         Some(
             codec::encode_with(VERSION, &[], &playlists, &deleted)
-                .map(|p| (p, stats))
+                .map(|p| (p, stats, transfer_items(&[], &playlists, &deleted)))
                 .map_err(internal),
         )
     }

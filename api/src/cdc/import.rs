@@ -300,8 +300,15 @@ pub(crate) fn prepare(
     force: bool,
     rewrite_files: bool,
 ) -> Result<ImportSession, FFICdcStatus> {
-    let packet = codec::decode(bytes)?;
+    prepare_packet(store, codec::decode(bytes)?, force, rewrite_files)
+}
 
+pub(crate) fn prepare_packet(
+    store: &impl Store,
+    packet: codec::Packet,
+    force: bool,
+    rewrite_files: bool,
+) -> Result<ImportSession, FFICdcStatus> {
     let (songs, local, metas, song_covers, sorted) = store.with(|db| {
         let sorted = sort_playlists(db, &packet.playlists, force)?;
         let hashes: Vec<String> = packet.songs.iter().map(|s| hex(s.hash)).collect();

@@ -49,7 +49,7 @@ use crate::idx::{to_c, vec_to_raw};
 
 mod import;
 
-pub(crate) use import::{Global, Store, commit, hex, prepare};
+pub(crate) use import::{Global, Store, commit, hex, prepare_packet};
 pub use import::{
     FFIImportFile, FFIImportFileKind, FFIImportFiles, ImportSession, cdc_import_cancel,
     cdc_import_commit, cdc_import_prepare,

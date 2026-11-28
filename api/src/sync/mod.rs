@@ -26,6 +26,7 @@ pub mod library;
 pub mod session;
 
 use std::{
+    collections::HashMap,
     ffi::{CString, c_char},
     path::PathBuf,
     ptr,
@@ -34,12 +35,12 @@ use std::{
 use storage::Db;
 use vpair::{DeviceManager, VPairState};
 
-use crate::cdc::{self, FFIImportFileKind, raw_slice};
+use crate::cdc::{self, FFIImportFileKind, Store, raw_slice};
 use crate::idx::vec_to_raw;
 use crate::panic::Status;
 use crate::{ptr_to_path, with_out};
 use frame::WireStatus;
-use library::{Flags, Plan, PlanError, Selection};
+use library::{Flags, Plan, PlanError, Selection, TransferKind};
 use session::{Env, Event, Kind, SessionError, SyncSession};
 
 /// result of any `sync_*` function (except `sync_free*`). `repr(u32)`:
@@ -134,6 +135,22 @@ pub struct FFISyncFiles {
     pub len: usize,
 }
 
+/// An item carried by the acknowledged data portion.
+#[repr(C)]
+pub struct FFISyncItem {
+    pub kind: TransferKind,
+    /// Local library id for a song, or zero if there is no local track.
+    pub track_id: i64,
+    pub name: *const c_char,
+}
+
+/// Owned by the session, valid until the next poll or `sync_free`.
+#[repr(C)]
+pub struct FFISyncItems {
+    pub ptr: *const FFISyncItem,
+    pub len: usize,
+}
+
 /// a sync session for C — an opaque pointer.
 pub struct FFISyncSession {
     inner: SyncSession,
@@ -141,6 +158,8 @@ pub struct FFISyncSession {
     names: Vec<CString>,
     replace: Vec<Option<CString>>,
     files: Vec<FFISyncFile>,
+    item_names: Vec<CString>,
+    items: Vec<FFISyncItem>,
 }
 
 /// the global core.
@@ -250,6 +269,8 @@ unsafe fn open(
                 names: Vec::new(),
                 replace: Vec::new(),
                 files: Vec::new(),
+                item_names: Vec::new(),
+                items: Vec::new(),
             })))
         })
     })
@@ -423,7 +444,78 @@ pub unsafe extern "C" fn sync_poll_event(
     crate::panic::guard(|| unsafe {
         with_out(out, EMPTY_EVENT, || {
             let s = self::session(session)?;
+            s.items.clear();
+            s.item_names.clear();
             Ok(s.inner.poll_event().map_or(EMPTY_EVENT, event_to_ffi))
+        })
+    })
+}
+
+/// Like `sync_poll_event`, with a list of songs, playlists and deletions
+/// carried by `Sent` or `Received`. The list describes the data portion;
+/// the original event counters still report the import's progress.
+///
+/// # Safety
+/// `session` comes from `sync_new`; both outputs must be valid pointers.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sync_poll_event_details(
+    session: *mut FFISyncSession,
+    out: *mut FFISyncEvent,
+    items: *mut FFISyncItems,
+) -> FFISyncStatus {
+    crate::panic::guard(|| unsafe {
+        if items.is_null() {
+            return FFISyncStatus::NullPointer;
+        }
+        items.write(FFISyncItems {
+            ptr: ptr::null(),
+            len: 0,
+        });
+        with_out(out, EMPTY_EVENT, || {
+            let s = self::session(session)?;
+            s.items.clear();
+            s.item_names.clear();
+            let Some((event, data)) = s.inner.poll_event_with_items() else {
+                return Ok(EMPTY_EVENT);
+            };
+            let hashes: Vec<_> = data.iter().filter_map(|item| item.hash.clone()).collect();
+            let mut tracks = HashMap::new();
+            if !hashes.is_empty() {
+                let rows = cdc::Global
+                    .with(|db| {
+                        db.get_track_hashes_by_hash(&hashes)
+                            .map_err(|_| cdc::FFICdcStatus::ReadFailed)
+                    })
+                    .unwrap_or_default();
+                tracks.extend(rows.into_iter().map(|(id, hash, _)| (hash, id)));
+            }
+            for item in data {
+                let track_id = item
+                    .hash
+                    .as_ref()
+                    .and_then(|hash| tracks.get(hash))
+                    .copied()
+                    .unwrap_or(0);
+                let name = if item.name.is_empty() {
+                    item.hash.unwrap_or_default()
+                } else {
+                    item.name
+                };
+                let name = CString::new(name.replace('\0', "�")).unwrap_or_default();
+                s.items.push(FFISyncItem {
+                    kind: item.kind,
+                    track_id,
+                    name: name.as_ptr(),
+                });
+                s.item_names.push(name);
+            }
+            if !s.items.is_empty() {
+                items.write(FFISyncItems {
+                    ptr: s.items.as_ptr(),
+                    len: s.items.len(),
+                });
+            }
+            Ok(event_to_ffi(event))
         })
     })
 }

@@ -32,7 +32,7 @@ use storage::Db;
 use vpair::{DeviceManager, KEY_LEN, VPairError, VPairState, crypt::OVERHEAD};
 
 use super::frame::{self, Frame, Mode, Reader, Tag, WireStatus};
-use super::library::{self, Plan, PortionStats, Want};
+use super::library::{self, Plan, PortionStats, TransferItem, Want};
 use crate::cdc::{self, FFICdcStatus, FFIImportFileKind, ImportSession, Store};
 
 /// access to the core for a session (replaced in tests).
@@ -88,6 +88,7 @@ enum State {
 /// a received data portion waiting for the frontend to write its files.
 pub struct PendingImport {
     pub(crate) session: ImportSession,
+    items: Vec<TransferItem>,
     /// for every file: the local file to write it over — a song with the same
     /// file name is replaced by the received one.
     pub(crate) replace: Vec<Option<PathBuf>>,
@@ -125,10 +126,11 @@ pub struct SyncSession {
     state: State,
     reader: Reader,
     out: Vec<u8>,
-    events: VecDeque<Event>,
+    events: VecDeque<(Event, Vec<TransferItem>)>,
     plan: Option<Plan>,
     /// what the data portion waiting for its `Ack` carries.
     sending: PortionStats,
+    sending_items: Vec<TransferItem>,
     import: Option<PendingImport>,
 }
 
@@ -154,6 +156,7 @@ impl SyncSession {
             events: VecDeque::new(),
             plan: None,
             sending: PortionStats::default(),
+            sending_items: Vec::new(),
             import: None,
         };
         if !host {
@@ -172,7 +175,15 @@ impl SyncSession {
     }
 
     pub fn poll_event(&mut self) -> Option<Event> {
+        self.poll_event_with_items().map(|(event, _)| event)
+    }
+
+    pub(crate) fn poll_event_with_items(&mut self) -> Option<(Event, Vec<TransferItem>)> {
         self.events.pop_front()
+    }
+
+    fn push_event(&mut self, event: Event) {
+        self.events.push_back((event, Vec::new()));
     }
 
     /// bytes received from the peer.
@@ -202,7 +213,7 @@ impl SyncSession {
         }
         let pending = self.import.take().ok_or(SessionError::NoImport)?;
         self.state = State::AwaitData;
-        self.commit(env, &pending.session, paths);
+        self.commit(env, &pending.session, paths, pending.items);
         self.drain(env);
         Ok(())
     }
@@ -252,10 +263,12 @@ impl SyncSession {
             (State::SentIndex, Tag::Ack) if ok => self.state = State::AwaitWant,
             (State::AwaitWant, Tag::Want) => self.on_want(env, header, payload),
             (State::SentData, Tag::Ack) => {
-                self.events.push_back(match ok {
-                    true => Event::Sent(self.sending),
-                    false => Event::PeerRejected(status),
-                });
+                let items = std::mem::take(&mut self.sending_items);
+                if ok {
+                    self.events.push_back((Event::Sent(self.sending), items));
+                } else {
+                    self.push_event(Event::PeerRejected(status));
+                }
                 self.send_next_portion(env);
             }
             (State::SentDone, Tag::Ack) if ok => self.end_round(env),
@@ -292,7 +305,7 @@ impl SyncSession {
         });
         match paired {
             Ok((VPairState::Paired, Some(paired_id))) => {
-                self.events.push_back(Event::Paired { paired_id });
+                self.push_event(Event::Paired { paired_id });
                 if self.host {
                     self.send_hello(env);
                 }
@@ -355,12 +368,17 @@ impl SyncSession {
             Ok(p) => p,
             Err(st) => return self.reject_fatal(env, st),
         };
-        let session = match cdc::prepare(env.store(), &packet, self.force, true) {
+        let packet = match codec::decode(&packet) {
+            Ok(packet) => packet,
+            Err(err) => return self.ack_import(env, import_status(err.into())),
+        };
+        let items = library::transfer_items(&packet.songs, &packet.playlists, &packet.deleted);
+        let session = match cdc::prepare_packet(env.store(), packet, self.force, true) {
             Ok(s) => s,
             Err(st) => return self.ack_import(env, import_status(st)),
         };
         if session.planned().next().is_none() {
-            return self.commit(env, &session, &[]);
+            return self.commit(env, &session, &[], items);
         }
         // a newer version of a known song goes over its file; a new song
         // with the same file name as a local one replaces it.
@@ -380,12 +398,18 @@ impl SyncSession {
                 (FFIImportFileKind::Cover | FFIImportFileKind::SongCover, None) => None,
             })
             .collect();
-        self.import = Some(PendingImport { session, replace });
+        self.import = Some(PendingImport { session, replace, items });
         self.state = State::Importing;
-        self.events.push_back(Event::Import);
+        self.push_event(Event::Import);
     }
 
-    fn commit(&mut self, env: &impl Env, session: &ImportSession, paths: &[Option<PathBuf>]) {
+    fn commit(
+        &mut self,
+        env: &impl Env,
+        session: &ImportSession,
+        paths: &[Option<PathBuf>],
+        items: Vec<TransferItem>,
+    ) {
         let songs = session
             .planned()
             .zip(paths)
@@ -397,7 +421,7 @@ impl SyncSession {
         };
         match cdc::commit(env.store(), session, paths) {
             Ok(()) => {
-                self.events.push_back(Event::Received(stats));
+                self.events.push_back((Event::Received(stats), items));
                 self.send(Tag::Ack, WireStatus::Ok, &[]);
             }
             Err(st) => self.ack_import(env, import_status(st)),
@@ -450,9 +474,10 @@ impl SyncSession {
     }
 
     fn send_next_portion(&mut self, env: &impl Env) {
-        match self.plan.as_mut().and_then(Plan::next_portion) {
-            Some(Ok((portion, stats))) => {
+        match self.plan.as_mut().and_then(Plan::next_portion_with_items) {
+            Some(Ok((portion, stats, items))) => {
                 self.sending = stats;
+                self.sending_items = items;
                 match self.send_sealed(env, Tag::Data, &portion) {
                     Ok(()) => self.state = State::SentData,
                     Err(st) => self.fail(env, st, false),
@@ -473,7 +498,7 @@ impl SyncSession {
         self.finish_process(env);
         if self.round == 2 {
             self.state = State::Done;
-            self.events.push_back(Event::Done);
+            self.push_event(Event::Done);
             return;
         }
         self.round = 2;
@@ -546,7 +571,7 @@ impl SyncSession {
         self.plan = None;
         self.import = None;
         self.finish_process(env);
-        self.events.push_back(Event::Failed { status, by_peer });
+        self.push_event(Event::Failed { status, by_peer });
     }
 
     fn finish_process(&self, env: &impl Env) {

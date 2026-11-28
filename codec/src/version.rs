@@ -6,7 +6,7 @@ use crate::CodecError;
 /// discriminant of the variant (`V0_1` → `1`). New versions get the next
 /// number; existing numbers never change.
 #[repr(u32)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Version {
     /// v0.1: layout described in the crate docs, without the deleted
     /// playlists section.
@@ -22,11 +22,13 @@ pub enum Version {
     /// removed entries travel too, so playlists edited on two devices merge
     /// entry by entry.
     V0_13 = 4,
+    /// v0.14: v0.13 + the display order of playlists.
+    V0_14 = 5,
 }
 
 impl Version {
     /// the newest version, used for new packets.
-    pub const LATEST: Version = Version::V0_13;
+    pub const LATEST: Version = Version::V0_14;
 
     /// the version carries the deleted playlists section.
     pub fn has_deleted(self) -> bool {
@@ -42,6 +44,11 @@ impl Version {
     /// the playlists section carries the entries and the removed entries.
     pub fn has_entries(self) -> bool {
         self as u32 >= Version::V0_13 as u32
+    }
+
+    /// the playlists section can carry display order.
+    pub fn has_display_order(self) -> bool {
+        self >= Version::V0_14
     }
 }
 
@@ -60,6 +67,7 @@ impl TryFrom<u32> for Version {
             2 => Ok(Version::V0_11),
             3 => Ok(Version::V0_12),
             4 => Ok(Version::V0_13),
+            5 => Ok(Version::V0_14),
             _ => Err(CodecError::UnsupportedVersion),
         }
     }

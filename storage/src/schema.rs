@@ -48,8 +48,16 @@ const REQUIRED_SCHEMA: &[(&str, &[&str])] = &[
     ("track_genres", &["track_id", "genre_id"]),
     (
         "playlists",
-        // `deleted_at` — added by migration 2.
-        &["id", "name", "cover_art", "created_at", "updated_at", "deleted_at"],
+        // `deleted_at` and `display_order` were added by migrations 2 and 5.
+        &[
+            "id",
+            "name",
+            "cover_art",
+            "created_at",
+            "updated_at",
+            "deleted_at",
+            "display_order",
+        ],
     ),
     // `entry_id`, `added_at` — added by migration 4.
     ("playlist_tracks", &["playlist_id", "song_hash", "position", "entry_id", "added_at"]),
@@ -167,6 +175,8 @@ CREATE TABLE IF NOT EXISTS playlist_removed (
     PRIMARY KEY (playlist_id, entry_id)
 );
 ",
+    // 5: optional display order for playlists.
+    "ALTER TABLE playlists ADD COLUMN display_order INTEGER;",
 ];
 
 /// the db exists but its structure fails verification (a broken file or

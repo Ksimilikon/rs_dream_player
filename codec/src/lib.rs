@@ -52,8 +52,8 @@
 //! 3. dates: `M` × (flags `u8` + `created_at` `u64` + `updated_at` `u64`),
 //!    fixed size. Flag bit 0: `created_at` is set, bit 1: `updated_at` is
 //!    set, bit 2 (v0.12+): the playlist has a cover in 5 / 6; an unset date
-//!    is written as 0 and must be ignored. Other bits are reserved (written as
-//!    0, ignored on read).
+//!    is written as 0 and must be ignored. Bit 3 (v0.14+) indicates a
+//!    display order in 9. Remaining bits are reserved.
 //! 4. track lists: `M` × (`u32` count `K` + `K` × `u128` song hash), in
 //!    playlist order. Hashes may point to songs that are not in the packet.
 //!
@@ -76,6 +76,11 @@
 //!    removal time `u64`, unix seconds)): the entries removed from the
 //!    playlist, so the receiver removes them too and doesn't bring them back.
 //!
+//! v0.14+ only:
+//!
+//! 9. display order: an `i64` for every playlist with flag bit 3, in
+//!    playlist order. Smaller values are displayed first.
+//!
 //! ## deleted playlists section ([`SectionTag::Deleted`])
 //!
 //! v0.11+, written after the playlists and only if some playlist is deleted.
@@ -95,6 +100,11 @@
 //! 1. count rows: `u32`, must equal `M`
 //! 2. file names: `M` × (`u16` length + UTF-8 payload), can be 0 length
 //! 3. covers: `M` × (`u32` length + raw image), 0 length = no cover
+//!
+//! ## sync version section ([`SectionTag::SyncVersion`])
+//!
+//! optional sync offer: one `u32` with the sender's highest supported packet
+//! version. The offer itself uses the older format accepted by legacy peers.
 //!
 //! a missing section decodes as empty.
 //!
@@ -190,6 +200,8 @@ pub struct Playlist {
     pub entries: Vec<Entry>,
     /// v0.13+: the entries removed from the playlist.
     pub removed: Vec<RemovedEntry>,
+    /// v0.14+: playlist display order, if assigned.
+    pub display_order: Option<i64>,
 }
 
 /// a playlist entry (v0.13+): one song at one place of a playlist.
@@ -248,6 +260,27 @@ pub fn encode_with(
     playlists: &[Playlist],
     deleted: &[DeletedPlaylist],
 ) -> Result<Vec<u8>, CodecError> {
+    encode_packet(version, songs, playlists, deleted, None)
+}
+
+/// encodes an initial sync packet with the sender's highest packet version.
+pub fn encode_sync_offer(
+    version: Version,
+    songs: &[Song],
+    playlists: &[Playlist],
+    deleted: &[DeletedPlaylist],
+    max_version: Version,
+) -> Result<Vec<u8>, CodecError> {
+    encode_packet(version, songs, playlists, deleted, Some(max_version))
+}
+
+fn encode_packet(
+    version: Version,
+    songs: &[Song],
+    playlists: &[Playlist],
+    deleted: &[DeletedPlaylist],
+    max_version: Option<Version>,
+) -> Result<Vec<u8>, CodecError> {
     let full = version.full_sections();
     let with_covers = !full && playlists.iter().any(|p| !p.cover.is_empty());
     let with_deleted = version.has_deleted() && !deleted.is_empty();
@@ -277,7 +310,7 @@ pub fn encode_with(
     // 2) version
     out.extend_from_slice(&u32::from(version).to_le_bytes());
     // 3) count sections
-    out.push(2 + u8::from(with_deleted) + u8::from(with_covers));
+    out.push(2 + u8::from(with_deleted) + u8::from(with_covers) + u8::from(max_version.is_some()));
     // 4) sections
     section(&mut out, SectionTag::Songs, |out| write_songs(out, songs, full))?;
     section(&mut out, SectionTag::Playlists, |out| {
@@ -285,6 +318,12 @@ pub fn encode_with(
     })?;
     if with_deleted {
         section(&mut out, SectionTag::Deleted, |out| write_deleted(out, deleted))?;
+    }
+    if let Some(max_version) = max_version {
+        section(&mut out, SectionTag::SyncVersion, |out| {
+            out.extend_from_slice(&u32::from(max_version).to_le_bytes());
+            Ok(())
+        })?;
     }
     if with_covers {
         section(&mut out, SectionTag::Covers, |out| write_covers(out, playlists))?;
@@ -304,6 +343,11 @@ pub fn peek_version(bytes: &[u8]) -> Result<Version, CodecError> {
 
 /// decodes a whole packet from `bytes`.
 pub fn decode(bytes: &[u8]) -> Result<Packet, CodecError> {
+    decode_sync_offer(bytes).map(|(packet, _)| packet)
+}
+
+/// decodes a packet and reads any advertised maximum, including future values.
+pub fn decode_sync_offer(bytes: &[u8]) -> Result<(Packet, Option<u32>), CodecError> {
     let mut r = Reader::new(bytes);
 
     // 1) start word
@@ -321,6 +365,7 @@ pub fn decode(bytes: &[u8]) -> Result<Packet, CodecError> {
     let mut playlists = None;
     let mut covers = None;
     let mut deleted = None;
+    let mut max_version = None;
     for _ in 0..count {
         let tag = r.u8()?;
         let len = usize::try_from(r.u64()?).map_err(|_| CodecError::UnexpectedEof)?;
@@ -332,6 +377,7 @@ pub fn decode(bytes: &[u8]) -> Result<Packet, CodecError> {
             }
             Ok(SectionTag::Covers) => set_once(&mut covers, read_covers(&mut s)?)?,
             Ok(SectionTag::Deleted) => set_once(&mut deleted, read_deleted(&mut s)?)?,
+            Ok(SectionTag::SyncVersion) => set_once(&mut max_version, s.u32()?)?,
             // unknown section: already skipped by `take(len)`.
             Err(_) => continue,
         }
@@ -350,12 +396,15 @@ pub fn decode(bytes: &[u8]) -> Result<Packet, CodecError> {
         }
     }
 
-    Ok(Packet {
-        version,
-        songs: songs.unwrap_or_default(),
-        playlists,
-        deleted: deleted.unwrap_or_default(),
-    })
+    Ok((
+        Packet {
+            version,
+            songs: songs.unwrap_or_default(),
+            playlists,
+            deleted: deleted.unwrap_or_default(),
+        },
+        max_version,
+    ))
 }
 
 // ──────────────────────────── sections ─────────────────────────────
@@ -514,7 +563,8 @@ fn write_playlists(
     for p in playlists {
         let flags = u8::from(p.created_at.is_some())
             | u8::from(p.updated_at.is_some()) << 1
-            | u8::from(full && !p.cover.is_empty()) << 2;
+            | u8::from(full && !p.cover.is_empty()) << 2
+            | u8::from(version.has_display_order() && p.display_order.is_some()) << 3;
         out.push(flags);
         out.extend_from_slice(&p.created_at.unwrap_or(0).to_le_bytes());
         out.extend_from_slice(&p.updated_at.unwrap_or(0).to_le_bytes());
@@ -560,6 +610,12 @@ fn write_playlists(
             out.extend_from_slice(&e.removed_at.to_le_bytes());
         }
     }
+    if version.has_display_order() {
+        // playlists 9. display order
+        for order in playlists.iter().filter_map(|p| p.display_order) {
+            out.extend_from_slice(&order.to_le_bytes());
+        }
+    }
     Ok(())
 }
 
@@ -579,6 +635,7 @@ fn read_playlists(r: &mut Reader<'_>, version: Version) -> Result<Vec<Playlist>,
     }
     // playlists 3. dates
     let mut covered = Vec::with_capacity(playlists.len());
+    let mut ordered = Vec::new();
     for p in &mut playlists {
         let flags = r.u8()?;
         let (created, updated) = (r.u64()?, r.u64()?);
@@ -586,6 +643,9 @@ fn read_playlists(r: &mut Reader<'_>, version: Version) -> Result<Vec<Playlist>,
         p.updated_at = (flags & 2 != 0).then_some(updated);
         // bit 2 is reserved before v0.12.
         covered.push(full && flags & 4 != 0);
+        if version.has_display_order() {
+            ordered.push(flags & 8 != 0);
+        }
     }
     // playlists 4. track lists
     for p in &mut playlists {
@@ -630,6 +690,10 @@ fn read_playlists(r: &mut Reader<'_>, version: Version) -> Result<Vec<Playlist>,
                 removed_at: r.u64()?,
             });
         }
+    }
+    // playlists 9. display order
+    for p in flagged(&mut playlists, &ordered) {
+        p.display_order = Some(r.i64()?);
     }
     Ok(playlists)
 }
@@ -852,6 +916,21 @@ mod tests {
         assert_eq!(packet.playlists, playlists_v0_13());
         assert_eq!(packet.deleted, deleted());
         assert_eq!(peek_version(&bytes), Ok(Version::V0_13));
+    }
+
+    #[test]
+    fn playlist_display_order_roundtrips_in_v0_14() {
+        let mut playlists = playlists_v0_13();
+        playlists[0].display_order = Some(i64::MIN);
+        let bytes = encode(Version::V0_14, &[], &playlists).unwrap();
+        assert_eq!(decode(&bytes).unwrap().playlists, playlists);
+
+        let legacy = encode(Version::V0_13, &[], &playlists).unwrap();
+        assert_eq!(
+            legacy,
+            encode(Version::V0_13, &[], &playlists_v0_13()).unwrap()
+        );
+        assert_eq!(decode(&legacy).unwrap().playlists, playlists_v0_13());
     }
 
     #[test]

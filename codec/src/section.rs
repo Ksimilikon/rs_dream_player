@@ -17,6 +17,8 @@ pub enum SectionTag {
     /// deleted playlists: names and deletion times (v0.11+).
     Deleted = 4,
     // 5 — reserved: the song info section of a v0.12 draft, never reuse.
+    /// highest packet version supported by the sender of a sync offer.
+    SyncVersion = 6,
 }
 
 impl From<SectionTag> for u8 {
@@ -35,6 +37,7 @@ impl TryFrom<u8> for SectionTag {
             2 => Ok(SectionTag::Playlists),
             3 => Ok(SectionTag::Covers),
             4 => Ok(SectionTag::Deleted),
+            6 => Ok(SectionTag::SyncVersion),
             _ => Err(n),
         }
     }

@@ -167,10 +167,11 @@ pub extern "system" fn Java_dev_dreamplayer_core_Native_idxGetPlaylists<'c>(
             let cover = new_string(env, unsafe { c_string(p.cover_art) }.as_deref())?;
             let created = boxed_long(env, p.has_created_at.then_some(p.created_at as i64))?;
             let updated = boxed_long(env, p.has_updated_at.then_some(p.updated_at as i64))?;
+            let order = boxed_long(env, p.has_display_order.then_some(p.display_order))?;
             items.push(env.new_object(
                 jni_str!("dev/dreamplayer/core/PlaylistInfo"),
                 jni_sig!(
-                    "(Ljava/lang/String;[JLjava/lang/String;Ljava/lang/Long;Ljava/lang/Long;)V"
+                    "(Ljava/lang/String;[JLjava/lang/String;Ljava/lang/Long;Ljava/lang/Long;Ljava/lang/Long;)V"
                 ),
                 &[
                     JValue::Object(&name),
@@ -178,6 +179,7 @@ pub extern "system" fn Java_dev_dreamplayer_core_Native_idxGetPlaylists<'c>(
                     JValue::Object(&cover),
                     JValue::Object(&created),
                     JValue::Object(&updated),
+                    JValue::Object(&order),
                 ],
             )?);
             Ok(())
@@ -496,6 +498,22 @@ pub extern "system" fn Java_dev_dreamplayer_core_Native_idxSetPlaylistCover<'c>(
         let name = opt_string(env, &name)?.map(|n| cstring(&n));
         let cover = opt_string(env, &cover)?.map(|c| cstring(&c));
         Ok(code(unsafe { idx::idx_set_playlist_cover(opt_ptr(&name), opt_ptr(&cover)) }))
+    })
+}
+
+/// sets the display order of playlist `name`.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_dreamplayer_core_Native_idxSetPlaylistDisplayOrder<'c>(
+    mut env: EnvUnowned<'c>,
+    _class: JClass<'c>,
+    name: JString<'c>,
+    order: i64,
+) -> i32 {
+    run(&mut env, |env| {
+        let name = opt_string(env, &name)?.map(|n| cstring(&n));
+        Ok(code(unsafe {
+            idx::idx_set_playlist_display_order(opt_ptr(&name), order)
+        }))
     })
 }
 

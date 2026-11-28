@@ -11,9 +11,6 @@
 //!   A one-way send ([`Selection`]) chooses what and with which [`Flags`],
 //!   like an export (without audio — the metadata of the songs only).
 //!
-//! every payload is a codec packet of [`VERSION`]; a peer that sends another
-//! version (an older app) is refused with [`WireStatus::VersionMismatch`].
-//!
 //! only songs that are in some playlist are synced. A playlist is wanted if
 //! it is missing locally, the remote one is newer (`updated_at`, an unset
 //! date counts as 0) or has entries this side doesn't know / removed entries
@@ -36,7 +33,7 @@ use std::{
     path::PathBuf,
 };
 
-use codec::{DeletedPlaylist, Playlist, Song, SongMeta, Version};
+use codec::{DeletedPlaylist, Packet, Playlist, Song, SongMeta, Version};
 use storage::entries;
 use storage::{
     Db,
@@ -49,8 +46,10 @@ use crate::cdc::{
     removed_to_packet, with_info,
 };
 
-/// the codec version of every sync payload; both sides must use it.
-pub const VERSION: Version = Version::V0_13;
+/// the shared bootstrap format with peers that predate negotiation.
+pub(crate) const LEGACY_VERSION: Version = Version::V0_13;
+/// the preferred format of this implementation.
+pub const VERSION: Version = Version::LATEST;
 /// a data portion is cut once its files and covers reach this size (one song
 /// is never split, so a single larger song makes a larger portion).
 pub const PORTION_BYTES: u64 = 16 << 20;
@@ -63,14 +62,9 @@ fn invalid<E>(_: E) -> WireStatus {
     WireStatus::InvalidPacket
 }
 
-/// a received payload is a packet of [`VERSION`]: another version is a
-/// peer of another app version (`VersionMismatch`), garbage — `InvalidPacket`.
+/// validates the packet header and accepts every supported codec version.
 pub fn check_version(bytes: &[u8]) -> Result<(), WireStatus> {
-    match codec::peek_version(bytes) {
-        Ok(v) if v == VERSION => Ok(()),
-        Ok(_) | Err(codec::CodecError::UnsupportedVersion) => Err(WireStatus::VersionMismatch),
-        Err(_) => Err(WireStatus::InvalidPacket),
-    }
+    codec::peek_version(bytes).map(|_| ()).map_err(invalid)
 }
 
 /// a db playlist -> a packet one: entries and removed entries, no cover.
@@ -82,12 +76,21 @@ fn playlist_of(p: &PlaylistHashRow) -> Playlist {
         name: p.name.clone(),
         created_at: p.created_at,
         updated_at: p.updated_at,
+        display_order: p.display_order,
         ..Playlist::default()
     }
 }
 
 /// the index of the local library.
 pub fn index(db: &Db) -> Result<Vec<u8>, WireStatus> {
+    index_for(db, VERSION, None)
+}
+
+pub(crate) fn index_for(
+    db: &Db,
+    version: Version,
+    offer: Option<Version>,
+) -> Result<Vec<u8>, WireStatus> {
     let playlists = db.get_playlist_hashes(None).map_err(internal)?;
     let mut seen = HashSet::new();
     let refs: Vec<String> = playlists
@@ -116,7 +119,11 @@ pub fn index(db: &Db) -> Result<Vec<u8>, WireStatus> {
         .into_iter()
         .map(deleted_from_db)
         .collect();
-    codec::encode_with(VERSION, &songs, &playlists, &deleted).map_err(internal)
+    match offer {
+        Some(max) => codec::encode_sync_offer(version, &songs, &playlists, &deleted, max),
+        None => codec::encode_with(version, &songs, &playlists, &deleted),
+    }
+    .map_err(internal)
 }
 
 /// what the local side lacks compared to a remote index.
@@ -135,6 +142,10 @@ impl Want {
     }
 
     pub fn encode(&self) -> Result<Vec<u8>, WireStatus> {
+        self.encode_for(VERSION)
+    }
+
+    pub(crate) fn encode_for(&self, version: Version) -> Result<Vec<u8>, WireStatus> {
         let whole = self.songs.iter().map(|&hash| Song {
             hash,
             ..Song::default()
@@ -153,26 +164,30 @@ impl Want {
                 ..Playlist::default()
             })
             .collect();
-        codec::encode(VERSION, &songs, &playlists).map_err(internal)
+        codec::encode(version, &songs, &playlists).map_err(internal)
     }
 
     pub fn decode(bytes: &[u8]) -> Result<Self, WireStatus> {
-        check_version(bytes)?;
-        let packet = codec::decode(bytes).map_err(invalid)?;
+        Ok(Self::from_packet(codec::decode(bytes).map_err(invalid)?))
+    }
+
+    pub(crate) fn from_packet(packet: Packet) -> Self {
         let (metas, songs): (Vec<&Song>, Vec<&Song>) =
             packet.songs.iter().partition(|s| s.meta.is_some());
-        Ok(Self {
+        Self {
             songs: songs.iter().map(|s| s.hash).collect(),
             metas: metas.iter().map(|s| s.hash).collect(),
             playlists: packet.playlists.into_iter().map(|p| p.name).collect(),
-        })
+        }
     }
 }
 
 /// compares a remote index with the local library.
 pub fn want(db: &Db, remote_index: &[u8]) -> Result<Want, WireStatus> {
-    check_version(remote_index)?;
-    let remote = codec::decode(remote_index).map_err(invalid)?;
+    want_for(db, &codec::decode(remote_index).map_err(invalid)?)
+}
+
+pub(crate) fn want_for(db: &Db, remote: &Packet) -> Result<Want, WireStatus> {
     let local_playlists = db.get_playlist_hashes(None).map_err(internal)?;
     // the remote songs this side has, with their dates.
     let remote_hashes: Vec<String> = remote.songs.iter().map(|s| hex(s.hash)).collect();
@@ -492,11 +507,14 @@ impl Plan {
     /// the next data portion; `None` — everything is sent. Reads files, so it
     /// is called without the core lock. An unreadable song file is skipped.
     pub fn next_portion(&mut self) -> Option<Result<(Vec<u8>, PortionStats), WireStatus>> {
-        self.next_portion_with_items()
+        self.next_portion_with_items(VERSION)
             .map(|portion| portion.map(|(data, stats, _)| (data, stats)))
     }
 
-    pub(crate) fn next_portion_with_items(&mut self) -> Option<Result<Portion, WireStatus>> {
+    pub(crate) fn next_portion_with_items(
+        &mut self,
+        version: Version,
+    ) -> Option<Result<Portion, WireStatus>> {
         // the songs with their files, then the ones without.
         for with_files in [true, false] {
             let songs = self.cut(with_files);
@@ -508,12 +526,17 @@ impl Plan {
                 playlists: 0,
             };
             return Some(
-                codec::encode(VERSION, &songs, &[])
+                codec::encode(version, &songs, &[])
                     .map(|p| (p, stats, transfer_items(&songs, &[], &[])))
                     .map_err(internal),
             );
         }
-        if self.playlists_sent || (self.playlists.is_empty() && self.deleted.is_empty()) {
+        let deleted = if version.has_deleted() {
+            &self.deleted[..]
+        } else {
+            &[]
+        };
+        if self.playlists_sent || (self.playlists.is_empty() && deleted.is_empty()) {
             return None;
         }
         self.playlists_sent = true;
@@ -532,13 +555,13 @@ impl Plan {
                 }
             })
             .collect();
-        let deleted: Vec<DeletedPlaylist> = self.deleted.iter().cloned().map(deleted_from_db).collect();
+        let deleted: Vec<DeletedPlaylist> = deleted.iter().cloned().map(deleted_from_db).collect();
         let stats = PortionStats {
             songs: 0,
             playlists: (playlists.len() + deleted.len()) as u32,
         };
         Some(
-            codec::encode_with(VERSION, &[], &playlists, &deleted)
+            codec::encode_with(version, &[], &playlists, &deleted)
                 .map(|p| (p, stats, transfer_items(&[], &playlists, &deleted)))
                 .map_err(internal),
         )

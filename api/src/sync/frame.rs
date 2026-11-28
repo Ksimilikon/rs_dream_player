@@ -1,8 +1,8 @@
 //! frames of the sync protocol over any byte stream (TCP, Bluetooth RFCOMM,
 //! ADB, ...). The header is open (not encrypted); the payload of `Index` /
-//! `Want` / `Data` is encrypted for the paired device, and the header is bound
-//! to it (it is the AAD of the encryption, so a changed tag / status / length
-//! fails the decryption).
+//! `Want` / `Data` and the optional version in `Ack` are encrypted for the
+//! paired device. The header is authenticated as AAD, so changing its tag,
+//! status or length invalidates the payload.
 //!
 //! header, [`HEADER_LEN`] bytes, integers little-endian:
 //! 1) magic: 4 bytes, [`MAGIC`] (`b"DPSY"`)
@@ -43,7 +43,8 @@ pub enum Tag {
     Data = 4,
     /// the sender has no more `Data` in this round (no payload).
     Done = 5,
-    /// the result of the last received frame (no payload).
+    /// the result of the last received frame; an offer Ack can carry an
+    /// encrypted codec version.
     Ack = 6,
     /// the session is broken off; the status says why (no payload).
     Abort = 7,
@@ -90,8 +91,7 @@ pub enum WireStatus {
     Internal = 9,
     /// the session modes of the two sides don't fit (e.g. sync against send).
     ModeMismatch = 10,
-    /// the payloads of the two sides are of different packet versions: one
-    /// of the apps is older and has to be updated.
+    /// a legacy peer requires its exact packet version.
     VersionMismatch = 11,
 }
 

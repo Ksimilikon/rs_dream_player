@@ -359,19 +359,137 @@ fn the_same_song_added_on_both_devices_is_kept_once() {
 }
 
 #[test]
-fn a_peer_of_another_version_is_refused() {
-    let old = codec::encode(codec::Version::V0_12, &[], &[]).unwrap();
-    assert_eq!(library::check_version(&old), Err(WireStatus::VersionMismatch));
-    let mut future = codec::encode(library::VERSION, &[], &[]).unwrap();
-    future[4..8].copy_from_slice(&99u32.to_le_bytes());
-    assert_eq!(library::check_version(&future), Err(WireStatus::VersionMismatch));
-    assert_eq!(library::check_version(b"junk"), Err(WireStatus::InvalidPacket));
-    let ok = codec::encode(library::VERSION, &[], &[]).unwrap();
-    assert_eq!(library::check_version(&ok), Ok(()));
+fn legacy_client_syncs_with_a_new_host() {
+    use codec::Version::V0_13;
 
-    let dev = Device::new();
-    assert_eq!(library::want(&dev.db, &old), Err(WireStatus::VersionMismatch));
-    assert_eq!(library::Want::decode(&old), Err(WireStatus::VersionMismatch));
+    let host = Device::new();
+    let peer = Device::new();
+    host.playlist("mix", 10, &[]);
+    host.db.set_playlist_display_order("mix", 7).unwrap();
+    let mut session = SyncSession::new(&host, host.con, true, Kind::Sync);
+
+    let send =
+        |tag, data: &[u8]| [&frame::header(tag, WireStatus::Ok, data.len())[..], data].concat();
+    let pub_key = *peer.mgr.borrow().pub_crypt();
+    let hello = [&pub_key[..], &[frame::Mode::Sync as u8]].concat();
+    session.feed(&host, &send(Tag::Hello, &hello));
+
+    let mut reader = frame::Reader::default();
+    reader.push(&session.take_output());
+    let Some(frame::Frame::Known {
+        tag: Tag::Hello,
+        payload,
+        ..
+    }) = reader.next_frame().unwrap()
+    else {
+        panic!("host must send Hello");
+    };
+    assert_eq!(payload.len(), pub_key.len() + 1);
+    let host_key = payload[..pub_key.len()].try_into().unwrap();
+    peer.mgr
+        .borrow_mut()
+        .pair(&peer.db, peer.con, &host_key)
+        .unwrap();
+
+    let read_packet = |reader: &mut frame::Reader, expected_tag| {
+        let Some(frame::Frame::Known {
+            tag,
+            header,
+            payload,
+            ..
+        }) = reader.next_frame().unwrap()
+        else {
+            panic!("host must send a packet");
+        };
+        assert_eq!(tag, expected_tag);
+        let plaintext = peer
+            .mgr
+            .borrow()
+            .decrypt(peer.con, &header, &payload)
+            .unwrap();
+        let packet = codec::decode(&plaintext).unwrap();
+        assert_eq!(packet.version, V0_13);
+        packet
+    };
+    let send_packet = |tag, playlists: &[codec::Playlist]| {
+        let data = codec::encode(V0_13, &[], playlists).unwrap();
+        let header = frame::header(tag, WireStatus::Ok, data.len() + vpair::crypt::OVERHEAD);
+        let payload = peer.mgr.borrow().encrypt(peer.con, &header, &data).unwrap();
+        [&header[..], &payload].concat()
+    };
+
+    assert_eq!(
+        read_packet(&mut reader, Tag::Index).playlists[0].name,
+        "mix"
+    );
+    session.feed(&host, &send(Tag::Ack, &[]));
+    let wanted = codec::Playlist {
+        name: "mix".into(),
+        ..codec::Playlist::default()
+    };
+    session.feed(&host, &send_packet(Tag::Want, &[wanted]));
+    reader.push(&session.take_output());
+    assert!(matches!(
+        reader.next_frame().unwrap(),
+        Some(frame::Frame::Known { tag: Tag::Ack, .. })
+    ));
+    let playlist = read_packet(&mut reader, Tag::Data).playlists.remove(0);
+    assert_eq!(playlist.name, "mix");
+    assert_eq!(playlist.display_order, None);
+
+    session.feed(&host, &send(Tag::Ack, &[]));
+    reader.push(&session.take_output());
+    assert!(matches!(
+        reader.next_frame().unwrap(),
+        Some(frame::Frame::Known { tag: Tag::Done, .. })
+    ));
+    session.feed(&host, &send(Tag::Ack, &[]));
+    session.feed(&host, &send_packet(Tag::Index, &[]));
+    reader.push(&session.take_output());
+    assert!(matches!(
+        reader.next_frame().unwrap(),
+        Some(frame::Frame::Known { tag: Tag::Ack, .. })
+    ));
+    assert!(read_packet(&mut reader, Tag::Want).playlists.is_empty());
+    session.feed(&host, &send(Tag::Ack, &[]));
+    session.feed(&host, &send(Tag::Done, &[]));
+    assert!(session.is_finished());
+    assert_eq!(
+        std::iter::from_fn(|| session.poll_event()).last(),
+        Some(Event::Done)
+    );
+}
+
+#[test]
+fn playlist_order_syncs_after_only_the_order_changed() {
+    let host = Device::new();
+    let client = Device::new();
+    host.playlist("mix", 10, &[]);
+    let (mut hs, mut cs) = sessions(&host, &client);
+    pump(&host, &mut hs, &client, &mut cs);
+    assert!(
+        client
+            .db
+            .get_playlist("mix".into())
+            .unwrap()
+            .get_display_order()
+            .is_none()
+    );
+
+    host.db.set_playlist_display_order("mix", 0).unwrap();
+    reconnect(&[&host, &client]);
+    let (mut hs, mut cs) = sessions(&host, &client);
+    let (he, ce) = pump(&host, &mut hs, &client, &mut cs);
+    assert_eq!(he.last(), Some(&Event::Done));
+    assert_eq!(ce.last(), Some(&Event::Done));
+    assert_eq!(
+        client
+            .db
+            .get_playlist("mix".into())
+            .unwrap()
+            .get_display_order(),
+        Some(0)
+    );
 }
 
 #[test]
@@ -502,6 +620,7 @@ fn sends_a_playlist_one_way() {
     let a = Device::new();
     let b = Device::new();
     a.playlist("mix", 10, &[("a.mp3", "2.mp3")]);
+    a.db.set_playlist_display_order("mix", -3).unwrap();
     a.playlist("other", 10, &[("o.mp3", "was_wallen_wir_trinken.mp3")]);
     b.playlist("mine", 10, &[("b.mp3", "was_wallen_wir_trinken.mp3")]);
 
@@ -519,6 +638,10 @@ fn sends_a_playlist_one_way() {
 
     let names: Vec<String> = b.playlists().into_iter().map(|(n, _)| n).collect();
     assert!(names.contains(&"mix".to_string()) && !names.contains(&"other".to_string()));
+    assert_eq!(
+        b.db.get_playlist("mix".into()).unwrap().get_display_order(),
+        Some(-3)
+    );
     assert_eq!(b.hashes().len(), 2);
     assert_eq!(a.hashes().len(), 2, "the sender got nothing");
 }

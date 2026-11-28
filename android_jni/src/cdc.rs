@@ -200,11 +200,12 @@ fn packet<'l>(env: &mut Env<'l>, pk: &FFIPacket) -> Result<JObject<'l>> {
         let updated = boxed_long(env, p.has_updated_at.then_some(p.updated_at as i64))?;
         let cover_name = new_string(env, unsafe { c_string(p.cover_name) }.as_deref())?;
         let cover = opt_bytes(env, p.cover, p.cover_len)?;
+        let order = boxed_long(env, p.has_display_order.then_some(p.display_order))?;
         pl_objs.push(env.new_object(
             jni_str!("dev/dreamplayer/core/PacketPlaylist"),
             jni_sig!(
                 "(Ljava/lang/String;Ljava/util/List;Ljava/lang/Long;Ljava/lang/Long;\
-                 Ljava/lang/String;[B)V"
+                 Ljava/lang/String;[BLjava/lang/Long;)V"
             ),
             &[
                 JValue::Object(&name),
@@ -213,6 +214,7 @@ fn packet<'l>(env: &mut Env<'l>, pk: &FFIPacket) -> Result<JObject<'l>> {
                 JValue::Object(&updated),
                 JValue::Object(&cover_name),
                 JValue::Object(&cover),
+                JValue::Object(&order),
             ],
         )?);
     }

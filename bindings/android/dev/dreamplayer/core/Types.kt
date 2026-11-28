@@ -4,16 +4,8 @@
 
 package dev.dreamplayer.core
 
-/**
- * packet format version written by default (`codec::Version::V0_13`: v0.1 +
- * deleted playlists; the songs section carries the song change dates,
- * metadata and cover files, the playlists section — the playlist covers,
- * entry ids and removed entries, so an import merges playlists exactly).
- * `3` — v0.12, without the entry ids (an import derives them); `2` — v0.11,
- * without the song dates, metadata and covers too; `1` — v0.1, without
- * deleted playlists too.
- */
-const val PACKET_VERSION: Int = 4
+/** packet v0.14, with playlist display order. `4` is v0.13. */
+const val PACKET_VERSION: Int = 5
 
 /**
  * result of a call that returns a value: [value] is set only when [status] is
@@ -67,6 +59,8 @@ data class PlaylistInfo(
     val createdAt: Long?,
     /** unix seconds. */
     val updatedAt: Long?,
+    /** smaller values come first. Null means no custom order. */
+    val displayOrder: Long? = null,
 )
 
 /** a song of an unpacked packet. */
@@ -90,6 +84,7 @@ data class PacketPlaylist(
     val updatedAt: Long?,
     val coverName: String?,
     val cover: ByteArray?,
+    val displayOrder: Long? = null,
 )
 
 data class Packet(
@@ -394,6 +389,6 @@ object WireStatus {
     const val INTERNAL = 9
     /** the two sides run different modes (sync / send / receive). */
     const val MODE_MISMATCH = 10
-    /** the other side runs another app version (packet format): update both. */
+    /** a legacy peer requires its exact packet format. */
     const val VERSION_MISMATCH = 11
 }

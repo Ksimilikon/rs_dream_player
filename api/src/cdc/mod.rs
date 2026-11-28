@@ -163,6 +163,8 @@ pub struct FFIPacketPlaylist {
     pub cover_name: *mut c_char, // null: no name / `with_covers == false`
     pub cover: *mut u8,          // null: no cover / `with_covers == false`
     pub cover_len: usize,
+    pub has_display_order: bool,
+    pub display_order: i64,
 }
 
 /// unpacked packet (owns the song and playlist buffers).
@@ -480,6 +482,7 @@ fn playlist_from_db(row: PlaylistHashRow, with_covers: bool) -> Result<Playlist,
         tracks,
         created_at: row.created_at,
         updated_at: row.updated_at,
+        display_order: row.display_order,
         cover_name,
         cover,
         entries: entries_to_packet(&row.entries),
@@ -545,6 +548,8 @@ fn playlist_to_ffi(playlist: Playlist, with_covers: bool) -> FFIPacketPlaylist {
         cover_name,
         cover,
         cover_len,
+        has_display_order: playlist.display_order.is_some(),
+        display_order: playlist.display_order.unwrap_or(0),
     }
 }
 

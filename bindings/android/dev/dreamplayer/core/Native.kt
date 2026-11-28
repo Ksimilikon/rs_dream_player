@@ -194,6 +194,9 @@ object Native {
      */
     @JvmStatic external fun idxSetPlaylistCover(name: String, cover: String?): Int
 
+    /** sets the display order of playlist [name]. Smaller values come first. */
+    @JvmStatic external fun idxSetPlaylistDisplayOrder(name: String, order: Long): Int
+
     /**
      * deletes a playlist softly: it disappears, its deletion mark syncs to
      * other devices (and goes into library packets); saving the name again

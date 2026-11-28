@@ -15,10 +15,12 @@
 //! round 2, client gives:     the same with the roles swapped
 //! ```
 //! a one-way send (`Send` on one side, `Receive` on the other, either of them
-//! may be the host) is a single round without comparing libraries: after the
-//! hellos the sender goes straight to `Data ×n` + `Done`, sending exactly the
-//! chosen selection. The mode is announced in `Hello`; modes that don't fit
-//! end the session with `ModeMismatch`.
+//! may be the host) is a single round without comparing libraries, sending
+//! exactly the chosen selection as `Data ×n` + `Done`. The mode is announced in `Hello`; modes that don't fit
+//! end the session with `ModeMismatch`. The first index (or an empty data
+//! packet for a one-way send) advertises the sender's highest codec version
+//! in a section ignored by legacy peers. The receiver picks the common
+//! version in its Want or in an encrypted Ack for a one-way send.
 //! an `Ack` with an error to `Data` is a warning (the next portion follows);
 //! to anything else — the end of the session. `Abort` ends it at any point;
 //! an unknown tag / status is answered with `Ack(InvalidPacket)`.
@@ -28,6 +30,7 @@ use std::{
     path::PathBuf,
 };
 
+use codec::{Packet, Version};
 use storage::Db;
 use vpair::{DeviceManager, KEY_LEN, VPairError, VPairState, crypt::OVERHEAD};
 
@@ -72,6 +75,7 @@ enum State {
     AwaitHello,
     // giving
     SentIndex,
+    SentOffer,
     AwaitWant,
     SentData,
     SentDone,
@@ -123,6 +127,7 @@ pub struct SyncSession {
     /// the selection of a one-way send, until it starts.
     push: Option<Plan>,
     round: u8,
+    version: Option<Version>,
     state: State,
     reader: Reader,
     out: Vec<u8>,
@@ -150,6 +155,7 @@ impl SyncSession {
             force,
             push,
             round: 1,
+            version: None,
             state: State::AwaitHello,
             reader: Reader::default(),
             out: Vec::new(),
@@ -261,6 +267,7 @@ impl SyncSession {
         match (self.state, tag) {
             (State::AwaitHello, Tag::Hello) => self.on_hello(env, payload),
             (State::SentIndex, Tag::Ack) if ok => self.state = State::AwaitWant,
+            (State::SentOffer, Tag::Ack) if ok => self.on_offer_ack(env, header, payload),
             (State::AwaitWant, Tag::Want) => self.on_want(env, header, payload),
             (State::SentData, Tag::Ack) => {
                 let items = std::mem::take(&mut self.sending_items);
@@ -329,10 +336,14 @@ impl SyncSession {
     }
 
     fn on_index(&mut self, env: &impl Env, header: &[u8], payload: &[u8]) {
-        let want = self
-            .open(env, header, payload)
-            .and_then(|index| env.run(|_, db| library::want(db, &index)))
-            .and_then(|want| want.encode());
+        let (index, offer) = match self.open_packet(env, header, payload) {
+            Ok(received) => received,
+            Err(st) => return self.reject_fatal(env, st),
+        };
+        let version = self.select_version(index.version, offer);
+        let want = env
+            .run(|_, db| library::want_for(db, &index))
+            .and_then(|want| want.encode_for(version));
         match want {
             Ok(want) => {
                 self.send(Tag::Ack, WireStatus::Ok, &[]);
@@ -346,10 +357,13 @@ impl SyncSession {
     }
 
     fn on_want(&mut self, env: &impl Env, header: &[u8], payload: &[u8]) {
-        let plan = self
-            .open(env, header, payload)
-            .and_then(|want| Want::decode(&want))
-            .and_then(|want| env.run(|_, db| Plan::new(db, &want)));
+        let (want, _) = match self.open_packet(env, header, payload) {
+            Ok(received) => received,
+            Err(st) => return self.reject_fatal(env, st),
+        };
+        self.select_version(want.version, None);
+        let want = Want::from_packet(want);
+        let plan = env.run(|_, db| Plan::new(db, &want));
         match plan {
             Ok(plan) => {
                 self.send(Tag::Ack, WireStatus::Ok, &[]);
@@ -361,17 +375,22 @@ impl SyncSession {
     }
 
     fn on_data(&mut self, env: &impl Env, header: &[u8], payload: &[u8]) {
-        let packet = match self
-            .open(env, header, payload)
-            .and_then(|p| library::check_version(&p).map(|()| p))
-        {
-            Ok(p) => p,
+        let (packet, offer) = match self.open_packet(env, header, payload) {
+            Ok(received) => received,
             Err(st) => return self.reject_fatal(env, st),
         };
-        let packet = match codec::decode(&packet) {
-            Ok(packet) => packet,
-            Err(err) => return self.ack_import(env, import_status(err.into())),
-        };
+        let version = self.select_version(packet.version, offer);
+        if self.mode == Mode::Receive
+            && offer.is_some()
+            && packet.songs.is_empty()
+            && packet.playlists.is_empty()
+            && packet.deleted.is_empty()
+        {
+            if let Err(st) = self.send_sealed(env, Tag::Ack, &u32::from(version).to_le_bytes()) {
+                self.fail(env, st, false);
+            }
+            return;
+        }
         let items = library::transfer_items(&packet.songs, &packet.playlists, &packet.deleted);
         let session = match cdc::prepare_packet(env.store(), packet, self.force, true) {
             Ok(s) => s,
@@ -441,9 +460,11 @@ impl SyncSession {
 
     fn start_giving(&mut self, env: &impl Env) {
         let con = self.con;
+        let version = self.version.unwrap_or(library::LEGACY_VERSION);
+        let offer = self.version.is_none().then_some(library::VERSION);
         let index = env.run(|mgr, db| {
             mgr.start_sending(con).map_err(vpair_status)?;
-            library::index(db)
+            library::index_for(db, version, offer)
         });
         match index.and_then(|index| self.send_sealed(env, Tag::Index, &index)) {
             Ok(()) => self.state = State::SentIndex,
@@ -464,17 +485,28 @@ impl SyncSession {
     /// starts a one-way send of the chosen selection.
     fn start_pushing(&mut self, env: &impl Env) {
         let con = self.con;
-        match env.run(|mgr, _| mgr.start_sending(con).map_err(vpair_status)) {
+        let offer = env
+            .run(|mgr, _| mgr.start_sending(con).map_err(vpair_status))
+            .and_then(|()| {
+                codec::encode_sync_offer(library::LEGACY_VERSION, &[], &[], &[], library::VERSION)
+                    .map_err(|_| WireStatus::Internal)
+            });
+        match offer.and_then(|offer| self.send_sealed(env, Tag::Data, &offer)) {
             Ok(()) => {
                 self.plan = self.push.take();
-                self.send_next_portion(env);
+                self.state = State::SentOffer;
             }
             Err(st) => self.fail(env, st, false),
         }
     }
 
     fn send_next_portion(&mut self, env: &impl Env) {
-        match self.plan.as_mut().and_then(Plan::next_portion_with_items) {
+        let version = self.version.unwrap_or(library::LEGACY_VERSION);
+        match self
+            .plan
+            .as_mut()
+            .and_then(|plan| plan.next_portion_with_items(version))
+        {
             Some(Ok((portion, stats, items))) => {
                 self.sending = stats;
                 self.sending_items = items;
@@ -524,6 +556,44 @@ impl SyncSession {
         self.out
             .extend_from_slice(&frame::header(tag, status, payload.len()));
         self.out.extend_from_slice(payload);
+    }
+
+    fn open_packet(
+        &self,
+        env: &impl Env,
+        header: &[u8],
+        payload: &[u8],
+    ) -> Result<(Packet, Option<u32>), WireStatus> {
+        let bytes = self.open(env, header, payload)?;
+        codec::decode_sync_offer(&bytes).map_err(|_| WireStatus::InvalidPacket)
+    }
+
+    fn select_version(&mut self, received: Version, offer: Option<u32>) -> Version {
+        let peer = offer.and_then(common_version).unwrap_or(received);
+        let version = self.version.unwrap_or(library::VERSION).min(peer);
+        self.version = Some(version);
+        version
+    }
+
+    fn on_offer_ack(&mut self, env: &impl Env, header: &[u8], payload: &[u8]) {
+        let version = if payload.is_empty() {
+            // an older receiver acknowledged the empty data as an import.
+            Ok(library::LEGACY_VERSION)
+        } else {
+            self.open(env, header, payload).and_then(|bytes| {
+                <[u8; 4]>::try_from(bytes.as_slice())
+                    .ok()
+                    .and_then(|bytes| common_version(u32::from_le_bytes(bytes)))
+                    .ok_or(WireStatus::InvalidPacket)
+            })
+        };
+        match version {
+            Ok(version) => {
+                self.version = Some(version);
+                self.send_next_portion(env);
+            }
+            Err(st) => self.fail(env, st, false),
+        }
     }
 
     /// sends `plain` encrypted for the peer, the header bound to it.
@@ -579,6 +649,10 @@ impl SyncSession {
         // not paired (yet) / already free — nothing to finish.
         let _ = env.run(|mgr, _| mgr.finish(con).map_err(|_| WireStatus::Internal));
     }
+}
+
+fn common_version(peer_max: u32) -> Option<Version> {
+    Version::try_from(peer_max.min(u32::from(library::VERSION))).ok()
 }
 
 fn vpair_status(e: VPairError) -> WireStatus {

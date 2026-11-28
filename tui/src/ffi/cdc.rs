@@ -9,11 +9,8 @@ use std::ptr;
 use api::cdc::{self, FFICdcStatus, FFIImportFileKind, FFIImportFiles, ImportSession};
 use api::mem;
 
-/// packet format version the frontend writes (`codec::Version::V0_13`:
-/// v0.1 + deleted playlists; the songs section carries the song dates,
-/// metadata and cover files, the playlists section — the playlist covers,
-/// entry ids and removed entries, so an import merges playlists exactly).
-const PACKET_VERSION: u32 = 4;
+/// packet v0.14, with playlist display order.
+const PACKET_VERSION: u32 = 5;
 
 /// what to put into the packet.
 #[derive(Debug, Clone, Copy)]

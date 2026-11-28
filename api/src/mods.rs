@@ -424,7 +424,7 @@ api_table! {
         idx_set_track_file_changed, idx_set_track_color, idx_set_track_label, idx_set_track_invalid,
         idx_set_tracks_invalid, idx_add_tracks, idx_set_track_volume, idx_set_track_path,
         idx_remove_track, idx_remove_invalid_tracks, idx_save_playlist, idx_set_playlist_cover,
-        idx_remove_playlist,
+        idx_remove_playlist, idx_set_playlist_display_order,
     ],
     player => [
         engine_add_track_id, engine_add_track_path, engine_play_pause, engine_play, engine_pause,
@@ -444,7 +444,8 @@ api_table! {
     ],
     sync => [
         sync_new, sync_new_send, sync_new_receive, sync_free, sync_feed, sync_take_output,
-        sync_poll_event, sync_finished, sync_import_files, sync_import_done, sync_cancel,
+        sync_poll_event, sync_poll_event_details, sync_finished, sync_import_files, sync_import_done,
+        sync_cancel,
     ],
 }
 

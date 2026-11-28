@@ -158,6 +158,7 @@ impl Db {
         cover_art: Option<String>,
         created_at: Option<u64>,
         updated_at: Option<u64>,
+        display_order: Option<i64>,
     ) -> Result<Playlist, Box<dyn Error>> {
         let tracks = self.load_playlist_tracks(id)?;
         let mut playlist = Playlist::from_tracks(tracks);
@@ -169,6 +170,9 @@ impl Db {
         if let Some(t) = updated_at {
             playlist.set_updated_at(t);
         }
+        if let Some(order) = display_order {
+            playlist.set_display_order(order);
+        }
         Ok(playlist)
     }
 
@@ -179,8 +183,9 @@ impl Db {
         name: Option<String>,
         id: Option<i64>,
     ) -> Result<Vec<Playlist>, Box<dyn Error>> {
-        let mut sql =
-            String::from("SELECT id, name, cover_art, created_at, updated_at FROM playlists");
+        let mut sql = String::from(
+            "SELECT id, name, cover_art, created_at, updated_at, display_order FROM playlists",
+        );
         // a deleted playlist is only a mark for sync.
         let mut conds: Vec<&str> = vec!["deleted_at IS NULL"];
         let mut vals: Vec<Value> = Vec::new();
@@ -194,7 +199,7 @@ impl Db {
         }
         sql.push_str(" WHERE ");
         sql.push_str(&conds.join(" AND "));
-        sql.push_str(" ORDER BY name");
+        sql.push_str(" ORDER BY display_order IS NULL, display_order, name");
 
         let mut stmt = self.conn.prepare(&sql)?;
         let metas = stmt
@@ -205,13 +210,14 @@ impl Db {
                     r.get::<_, Option<String>>(2)?,
                     r.get::<_, Option<i64>>(3)?.map(|t| t as u64),
                     r.get::<_, Option<i64>>(4)?.map(|t| t as u64),
+                    r.get::<_, Option<i64>>(5)?,
                 ))
             })?
             .collect::<Result<Vec<_>, _>>()?;
 
         let mut out = Vec::with_capacity(metas.len());
-        for (pid, pname, cover, created, updated) in metas {
-            out.push(self.build_playlist(pid, pname, cover, created, updated)?);
+        for (pid, pname, cover, created, updated, order) in metas {
+            out.push(self.build_playlist(pid, pname, cover, created, updated, order)?);
         }
         Ok(out)
     }
@@ -387,9 +393,27 @@ impl Db {
     pub fn set_playlist_cover(&self, name: &str, cover: Option<&Path>) -> Result<bool, Box<dyn Error>> {
         let cover = cover.map(|p| p.to_string_lossy().into_owned());
         let changed = self.conn.execute(
-            "UPDATE playlists SET cover_art = ?2, updated_at = ?3 \
+            "UPDATE playlists SET cover_art = ?2, updated_at = MAX(?3, IFNULL(updated_at, 0)) \
              WHERE name = ?1 AND deleted_at IS NULL",
             params![name, cover, unix_now() as i64],
+        )?;
+        Ok(changed > 0)
+    }
+
+    /// sets the display order of a live playlist. Smaller numbers come first.
+    pub fn set_playlist_display_order(
+        &self,
+        name: &str,
+        order: i64,
+    ) -> Result<bool, Box<dyn Error>> {
+        // keep consecutive reorders visible to sync even in the same second.
+        let changed = self.conn.execute(
+            "UPDATE playlists SET display_order = ?2, \
+                updated_at = CASE WHEN display_order IS NOT ?2 \
+                    THEN MAX(?3, IFNULL(updated_at, 0) + (updated_at IS NOT 9223372036854775807)) \
+                    ELSE updated_at END \
+             WHERE name = ?1 AND deleted_at IS NULL",
+            params![name, order, unix_now() as i64],
         )?;
         Ok(changed > 0)
     }
@@ -764,7 +788,8 @@ impl Db {
         &self,
         names: Option<&[String]>,
     ) -> Result<Vec<PlaylistHashRow>, Box<dyn Error>> {
-        const COLUMNS: &str = "SELECT id, name, cover_art, created_at, updated_at FROM playlists";
+        const COLUMNS: &str =
+            "SELECT id, name, cover_art, created_at, updated_at, display_order FROM playlists";
         let meta = |r: &rusqlite::Row<'_>| {
             Ok(PlaylistHashRow {
                 id: r.get(0)?,
@@ -772,6 +797,7 @@ impl Db {
                 cover_art: r.get::<_, Option<String>>(2)?.map(PathBuf::from),
                 created_at: r.get::<_, Option<i64>>(3)?.map(|v| v as u64),
                 updated_at: r.get::<_, Option<i64>>(4)?.map(|v| v as u64),
+                display_order: r.get(5)?,
                 hashes: Vec::new(),
                 entries: Vec::new(),
                 removed: Vec::new(),
@@ -978,19 +1004,22 @@ impl Indexator for Db {
 
         let tx = self.conn.unchecked_transaction()?;
         tx.execute(
-            "INSERT INTO playlists (name, cover_art, created_at, updated_at) \
-             VALUES (?1, ?2, COALESCE(?3, ?5), ?4) \
+            "INSERT INTO playlists (name, cover_art, created_at, updated_at, display_order) \
+             VALUES (?1, ?2, COALESCE(?3, ?5), COALESCE(?4, ?5), ?6) \
              ON CONFLICT(name) DO UPDATE SET \
                 cover_art = excluded.cover_art, \
                 created_at = COALESCE(?3, created_at, ?5), \
-                updated_at = excluded.updated_at, \
+                updated_at = COALESCE(?4, MAX(?5, IFNULL(updated_at, 0), \
+                    IFNULL(deleted_at, 0) + (deleted_at IS NOT 9223372036854775807))), \
+                display_order = COALESCE(?6, display_order), \
                 deleted_at = NULL",
             params![
                 name,
                 cover,
                 created.map(|t| t as i64),
-                updated as i64,
-                now as i64
+                playlist.get_updated_at().map(|t| t as i64),
+                now as i64,
+                playlist.get_display_order(),
             ],
         )?;
         let playlist_id: i64 =
@@ -1036,19 +1065,25 @@ impl Indexator for Db {
 
     /// `name` is the playlist name; loads it together with its ordered tracks.
     fn get_playlist(&self, name: String) -> Result<Playlist, Box<dyn Error>> {
-        let (id, cover, created, updated): (i64, Option<String>, Option<i64>, Option<i64>) =
-            self.conn.query_row(
-                "SELECT id, cover_art, created_at, updated_at FROM playlists \
+        let (id, cover, created, updated, order): (
+            i64,
+            Option<String>,
+            Option<i64>,
+            Option<i64>,
+            Option<i64>,
+        ) = self.conn.query_row(
+            "SELECT id, cover_art, created_at, updated_at, display_order FROM playlists \
                  WHERE name = ?1 AND deleted_at IS NULL",
-                [&name],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-            )?;
+            [&name],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        )?;
         self.build_playlist(
             id,
             name,
             cover,
             created.map(|t| t as u64),
             updated.map(|t| t as u64),
+            order,
         )
     }
 
@@ -1197,13 +1232,14 @@ fn merge_playlist(conn: &Connection, pl: &PlaylistHashRow) -> Result<(), Box<dyn
     let (playlist_id, local_at) = match local {
         None => {
             conn.execute(
-                "INSERT INTO playlists (name, cover_art, created_at, updated_at) \
-                 VALUES (?1, ?2, ?3, ?4)",
+                "INSERT INTO playlists (name, cover_art, created_at, updated_at, display_order) \
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
                 params![
                     pl.name,
                     cover,
                     pl.created_at.map(|t| t as i64),
                     pl.updated_at.map(|t| t as i64),
+                    pl.display_order,
                 ],
             )?;
             (conn.last_insert_rowid(), None)
@@ -1211,14 +1247,15 @@ fn merge_playlist(conn: &Connection, pl: &PlaylistHashRow) -> Result<(), Box<dyn
         Some((id, updated, deleted)) => {
             let local_at = updated.map(|t| t as u64);
             // the remote copy changed later (or this one is deleted): its
-            // cover and creation date win.
+            // metadata wins. Older packets omit display order.
             let remote_wins = deleted.is_some() || pl.updated_at.unwrap_or(0) > local_at.unwrap_or(0);
             let updated = local_at.max(pl.updated_at);
             conn.execute(
                 "UPDATE playlists SET \
                     cover_art = CASE WHEN ?2 THEN COALESCE(?3, cover_art) ELSE cover_art END, \
                     created_at = CASE WHEN ?2 THEN COALESCE(?4, created_at) ELSE created_at END, \
-                    updated_at = ?5, deleted_at = NULL \
+                    updated_at = ?5, deleted_at = NULL, \
+                    display_order = CASE WHEN ?2 THEN COALESCE(?6, display_order) ELSE display_order END \
                  WHERE id = ?1",
                 params![
                     id,
@@ -1226,6 +1263,7 @@ fn merge_playlist(conn: &Connection, pl: &PlaylistHashRow) -> Result<(), Box<dyn
                     cover,
                     pl.created_at.map(|t| t as i64),
                     updated.map(|t| t as i64),
+                    pl.display_order,
                 ],
             )?;
             (id, local_at)
@@ -1274,7 +1312,8 @@ fn merge_playlist(conn: &Connection, pl: &PlaylistHashRow) -> Result<(), Box<dyn
 /// Unknown / already deleted — no-op.
 fn soft_delete(conn: &Connection, name: &str, at: u64) -> Result<(), Box<dyn Error>> {
     let changed = conn.execute(
-        "UPDATE playlists SET deleted_at = ?2 WHERE name = ?1 AND deleted_at IS NULL",
+        "UPDATE playlists SET deleted_at = MAX(?2, IFNULL(updated_at, 0)) \
+         WHERE name = ?1 AND deleted_at IS NULL",
         params![name, at as i64],
     )?;
     if changed > 0 {
@@ -1329,6 +1368,7 @@ pub struct PlaylistHashRow {
     pub cover_art: Option<PathBuf>,
     pub created_at: Option<u64>,
     pub updated_at: Option<u64>,
+    pub display_order: Option<i64>,
     /// song hashes in playlist order.
     pub hashes: Vec<String>,
     /// (entry id, addition time) of every song of `hashes` (same order); for
@@ -1844,6 +1884,7 @@ mod tests {
             cover_art: None,
             created_at: Some(1),
             updated_at: Some(u64::from(u32::MAX)),
+            display_order: None,
             hashes: Vec::new(),
             entries: Vec::new(),
             removed: Vec::new(),
@@ -1961,6 +2002,7 @@ mod tests {
                  DROP INDEX playlist_tracks_entry; \
                  ALTER TABLE playlist_tracks DROP COLUMN entry_id; \
                  ALTER TABLE playlist_tracks DROP COLUMN added_at; \
+                 ALTER TABLE playlists DROP COLUMN display_order; \
                  ALTER TABLE playlists DROP COLUMN deleted_at; \
                  ALTER TABLE tracks DROP COLUMN ignore_orphan; \
                  ALTER TABLE tracks DROP COLUMN updated_at; \
@@ -1991,6 +2033,7 @@ mod tests {
             .collect();
         assert_eq!(pl.entries, legacy);
         assert!(pl.removed.is_empty());
+        assert_eq!(pl.display_order, None);
     }
 
     /// (entry ids, hashes) of the live playlist `name`.
@@ -2123,6 +2166,7 @@ mod tests {
             cover_art: None,
             created_at: None,
             updated_at: Some(10),
+            display_order: None,
             hashes: hashes.clone(),
             entries: Vec::new(),
             removed: Vec::new(),
@@ -2136,6 +2180,7 @@ mod tests {
             cover_art: None,
             created_at: None,
             updated_at: Some(10),
+            display_order: None,
             hashes: hashes.clone(),
             entries: Vec::new(),
             removed: Vec::new(),
@@ -2292,6 +2337,26 @@ mod tests {
         assert!(!db.set_playlist_cover("nope", None).unwrap());
         db.remove_playlist("mix").unwrap();
         assert!(!db.set_playlist_cover("mix", None).unwrap());
+    }
+
+    #[test]
+    fn playlist_display_order_survives_an_import_without_it() {
+        let dir = tempdir().unwrap();
+        let db = Db::init(dir.path().join(DB_FILE_NAME)).unwrap();
+        save_named(&db, "a", vec![], 100);
+        save_named(&db, "z", vec![], 100);
+        assert!(db.set_playlist_display_order("z", 0).unwrap());
+
+        let mut legacy = exported(&db, "z");
+        legacy.display_order = None;
+        legacy.updated_at = legacy.updated_at.map(|at| at + 1);
+        db.save_import(&[], &[], &[], &[legacy], &[]).unwrap();
+
+        let playlists = db.get_playlists(None, None).unwrap();
+        let names: Vec<_> = playlists.iter().filter_map(Playlist::get_name).collect();
+        assert_eq!(names, ["z", "a"]);
+        assert_eq!(playlists[0].get_display_order(), Some(0));
+        assert_eq!(playlists[1].get_display_order(), None);
     }
 
     #[test]
@@ -2527,6 +2592,7 @@ mod tests {
             cover_art: None,
             created_at: None,
             updated_at: Some(20),
+            display_order: None,
             hashes: vec![hash.clone(), "ffffffffffffffffffffffffffffffff".into()],
             entries: Vec::new(),
             removed: Vec::new(),

@@ -35,6 +35,7 @@ pub struct PlaylistInfo {
     pub cover_art: Option<String>,
     pub created_at: Option<u64>,
     pub updated_at: Option<u64>,
+    pub display_order: Option<i64>,
 }
 
 /// `*const c_char` -> `Option<String>` (null -> None). Copies the data.
@@ -117,6 +118,7 @@ impl PlaylistInfo {
             cover_art: unsafe { opt_string(p.cover_art) },
             created_at: p.has_created_at.then_some(p.created_at),
             updated_at: p.has_updated_at.then_some(p.updated_at),
+            display_order: p.has_display_order.then_some(p.display_order),
         }
     }
 }

@@ -97,6 +97,10 @@ impl<'a> Reader<'a> {
         self.array().map(u64::from_le_bytes)
     }
 
+    pub(crate) fn i64(&mut self) -> Result<i64, CodecError> {
+        self.array().map(i64::from_le_bytes)
+    }
+
     pub(crate) fn hash(&mut self) -> Result<u128, CodecError> {
         self.array().map(u128::from_le_bytes)
     }

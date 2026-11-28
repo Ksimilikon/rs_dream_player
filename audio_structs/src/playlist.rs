@@ -14,6 +14,7 @@ pub struct Playlist {
     cover_art: Option<PathBuf>,
     updated_at: Option<u64>,
     created_at: Option<u64>,
+    display_order: Option<i64>,
 }
 
 // making playlist
@@ -29,6 +30,7 @@ impl Playlist {
             cover_art: None,
             updated_at: None,
             created_at: None,
+            display_order: None,
         })
     }
 
@@ -52,6 +54,7 @@ impl Playlist {
             cover_art: None,
             updated_at: None,
             created_at: None,
+            display_order: None,
         }
     }
 }
@@ -125,6 +128,12 @@ impl Playlist {
     }
     pub fn get_updated_at(&self) -> Option<u64> {
         self.updated_at
+    }
+    pub fn set_display_order(&mut self, order: i64) {
+        self.display_order = Some(order);
+    }
+    pub fn get_display_order(&self) -> Option<i64> {
+        self.display_order
     }
     pub fn get_tracks(&self) -> &Vec<TrackVirtual> {
         self.tracks.as_ref()

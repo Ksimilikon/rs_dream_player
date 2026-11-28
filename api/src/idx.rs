@@ -85,6 +85,9 @@ pub struct FFIPlaylist {
 
     pub has_created_at: bool, // Option<u64>
     pub created_at: u64,
+
+    pub has_display_order: bool,
+    pub display_order: i64,
 }
 
 #[repr(C)]
@@ -317,6 +320,8 @@ fn playlist_to_ffi(playlist: &Playlist) -> FFIPlaylist {
         updated_at,
         has_created_at,
         created_at,
+        has_display_order: playlist.get_display_order().is_some(),
+        display_order: playlist.get_display_order().unwrap_or(0),
     }
 }
 
@@ -1002,6 +1007,31 @@ pub unsafe extern "C" fn idx_set_playlist_cover(
         };
         status(with_db(|db| {
             match db.set_playlist_cover(&name, cover.as_deref()) {
+                Ok(true) => Ok(()),
+                Ok(false) => Err(FFIIdxStatus::NotFound),
+                Err(_) => Err(FFIIdxStatus::WriteFailed),
+            }
+        }))
+    })
+}
+
+/// sets the display order of a live playlist. Smaller numbers come first.
+/// Returns `NotFound` if the playlist does not exist or is deleted.
+///
+/// # Safety
+/// `name` is a valid C string (not null).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn idx_set_playlist_display_order(
+    name: *const c_char,
+    order: i64,
+) -> FFIIdxStatus {
+    crate::panic::guard(|| {
+        let name = match unsafe { c_to_string(name) } {
+            Ok(name) => name,
+            Err(e) => return e.into(),
+        };
+        status(with_db(|db| {
+            match db.set_playlist_display_order(&name, order) {
                 Ok(true) => Ok(()),
                 Ok(false) => Err(FFIIdxStatus::NotFound),
                 Err(_) => Err(FFIIdxStatus::WriteFailed),
